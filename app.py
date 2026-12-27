@@ -32,6 +32,13 @@ def load_market_rankings():
     return pd.DataFrame()
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def load_performance_log():
+    if os.path.exists("performance_log.csv"):
+        return pd.read_csv("performance_log.csv")
+    return pd.DataFrame()
+
+
 def run_with_timeout(fn, timeout_sec=4, default=None):
     ex = ThreadPoolExecutor(max_workers=1)
     future = ex.submit(fn)
@@ -203,17 +210,18 @@ if "portfolio" not in st.session_state:
     ])
 
 st.title("📈 AI Investment Analyst v4")
-st.caption("Core vs. Satellite • DCF Intrinsic Value • Accounting Red Flags • Macro Rotation • Head-to-Head CIO")
+st.caption("Core vs. Satellite • DCF Intrinsic Value • Accounting Red Flags • Macro Rotation • Auto-Tracked Benchmark")
 
 client = get_gemini_client()
 rankings_df = load_market_rankings()
+perf_df = load_performance_log()
 is_v4_data = not rankings_df.empty and "Core_Score" in rankings_df.columns
 
 tab1, tab2, tab3, tab4 = st.tabs([
     "🌐 S&P 500 Screener & Macro",
     "🔬 4-Year Deep Dive & Signals",
     "⚔️ Head-to-Head Battle",
-    "💼 Portfolio & Vol Sizer",
+    "📊 Auto Benchmark & Sizer",
 ])
 
 # ==========================================
@@ -416,9 +424,56 @@ Format:
                     st.write_stream(stream_gemini(client, prompt))
 
 # ==========================================
-# TAB 4: PORTFOLIO & INVERSE-VOL SIZER
+# TAB 4: AUTO BENCHMARK, SIZER & PORTFOLIO
 # ==========================================
 with tab4:
+    st.markdown("#### 📊 Automated Daily Benchmark: Model vs. S&P 500 (SPY)")
+    st.caption("Hands-free $10,000 shadow portfolios updated every weekday after close • Auto-rebalanced monthly.")
+
+    if perf_df.empty:
+        st.info(
+            "Waiting for Day 1 of your automated benchmark! "
+            "Run **GitHub → Actions → Daily S&P 500 Deep Scan → Run workflow** once to lock in your starting Top 5 Core and Top 10 Overall portfolios."
+        )
+    else:
+        latest = perf_df.iloc[-1]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric(
+            "Top 5 Core Return",
+            f"{latest['Top5_Core_Ret_Pct']:+.2f}%",
+            f"{latest['Core5_Alpha_Pct']:+.2f}% vs SPY",
+        )
+        k2.metric(
+            "Top 10 Overall Return",
+            f"{latest['Top10_Overall_Ret_Pct']:+.2f}%",
+            f"{latest['Overall10_Alpha_Pct']:+.2f}% vs SPY",
+        )
+        k3.metric("SPY Benchmark", f"{latest['SPY_Ret_Pct']:+.2f}%", f"${latest['SPY_Val']:,.2f}")
+        k4.metric("Trading Days Logged", f"{len(perf_df)}", f"Since {perf_df['Date'].iloc[0]}")
+
+        chart_data = perf_df.set_index("Date")[
+            ["Top5_Core_Ret_Pct", "Top10_Overall_Ret_Pct", "SPY_Ret_Pct"]
+        ].rename(columns={
+            "Top5_Core_Ret_Pct": "Top 5 Core (%)",
+            "Top10_Overall_Ret_Pct": "Top 10 Overall (%)",
+            "SPY_Ret_Pct": "SPY Benchmark (%)",
+        })
+        st.line_chart(chart_data, height=300)
+
+        h1, h2 = st.columns(2)
+        h1.info(f"**Active Top 5 Core Holdings:** {latest['Top5_Core_Tickers']}")
+        h2.info(f"**Active Top 10 Overall Holdings:** {latest['Top10_Overall_Tickers']}")
+
+        with st.expander("View Full Daily Performance Log & Download CSV"):
+            st.dataframe(perf_df.sort_values("Date", ascending=False), hide_index=True, use_container_width=True)
+            st.download_button(
+                "💾 Download performance_log.csv",
+                data=perf_df.to_csv(index=False),
+                file_name="performance_log.csv",
+                mime="text/csv",
+            )
+
+    st.divider()
     st.markdown("#### ⚖️ Inverse-Volatility Position Sizer")
     st.caption("Automatically allocates less money to wild, volatile stocks and more to steady compounders.")
     s_col1, s_col2 = st.columns([3, 1])
@@ -451,7 +506,7 @@ with tab4:
             st.dataframe(pd.DataFrame(s_rows), hide_index=True, use_container_width=True)
 
     st.divider()
-    st.markdown("#### 💼 Paper Portfolio vs. SPY")
+    st.markdown("#### 💼 Manual Paper Portfolio vs. SPY")
     with st.expander("➕ Log a New Paper Buy"):
         c1, c2, c3, c4 = st.columns(4)
         buy_ticker = c1.text_input("Ticker", value="VOO").strip().upper()
