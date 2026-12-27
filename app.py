@@ -1,148 +1,166 @@
 import json
 import os
-import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
 from google import genai
 
 st.set_page_config(
-    page_title="AI Investment Analyst",
+    page_title="AI Investment Analyst v2",
     page_icon="📈",
     layout="wide",
 )
 
-# --- API KEY SETUP ---
+
 def get_gemini_client():
     api_key = (
         st.secrets.get("Gemini_API_Key")
         or st.secrets.get("GEMINI_API_KEY")
         or os.environ.get("GEMINI_API_KEY")
     )
-    if not api_key:
-        return None
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=api_key) if api_key else None
 
 
-# --- CORE SCORING ENGINE ---
+@st.cache_data(ttl=600, show_spinner=False)
+def load_market_rankings():
+    if os.path.exists("market_rankings.csv"):
+        return pd.read_csv("market_rankings.csv")
+    return pd.DataFrame()
+
+
 @st.cache_data(ttl=900, show_spinner=False)
-def analyze_stock(ticker: str):
+def get_4yr_deep_dive(ticker: str):
     t = yf.Ticker(ticker.upper())
-    info = t.info
-
-    if not info or "currentPrice" not in info:
+    info = t.info or {}
+    price = info.get("currentPrice") or info.get("regularMarketPrice")
+    if not price:
         return None
 
-    price = info.get("currentPrice", 0)
-    pe = info.get("trailingPE")
-    fwd_pe = info.get("forwardPE")
-    rev_growth = info.get("revenueGrowth")
-    profit_margin = info.get("profitMargins")
-    roe = info.get("returnOnEquity")
-    debt_to_equity = info.get("debtToEquity")
-    fcf = info.get("freeCashflow")
-    mcap = info.get("marketCap")
+    # Build 4-year financial summary table
+    inc = t.income_stmt
+    cf = t.cashflow
+    bs = t.balance_sheet
 
-    quality_score = 50
-    if profit_margin is not None:
-        quality_score += 25 if profit_margin > 0.15 else (10 if profit_margin > 0.05 else -15)
-    if roe is not None:
-        quality_score += 25 if roe > 0.15 else (10 if roe > 0.08 else -15)
+    def grab(df, names):
+        if df is None or df.empty:
+            return pd.Series(dtype=float)
+        for n in names:
+            if n in df.index:
+                return df.loc[n].dropna()
+        return pd.Series(dtype=float)
 
-    growth_score = 50
-    if rev_growth is not None:
-        growth_score += 35 if rev_growth > 0.12 else (15 if rev_growth > 0.05 else -20)
+    rev = grab(inc, ["Total Revenue", "Operating Revenue"])
+    net = grab(inc, ["Net Income", "Net Income Common Stockholders"])
+    fcf = grab(cf, ["Free Cash Flow"])
+    debt = grab(bs, ["Total Debt"])
+    shares = grab(inc, ["Diluted Average Shares", "Basic Average Shares"])
 
-    health_score = 60
-    if debt_to_equity is not None:
-        health_score += 25 if debt_to_equity < 60 else (0 if debt_to_equity < 150 else -30)
-    if fcf is not None and fcf > 0:
-        health_score += 15
+    years = sorted(set(rev.index) | set(net.index) | set(fcf.index))[-4:]
+    history_rows = []
+    for y in years:
+        r = rev.get(y, np.nan)
+        n = net.get(y, np.nan)
+        f = fcf.get(y, np.nan)
+        d = debt.get(y, np.nan)
+        s = shares.get(y, np.nan)
+        history_rows.append({
+            "Year": str(y)[:4],
+            "Revenue ($B)": round(r / 1e9, 2) if pd.notna(r) else None,
+            "Net Income ($B)": round(n / 1e9, 2) if pd.notna(n) else None,
+            "Profit Margin %": round((n / r) * 100, 1) if (pd.notna(r) and pd.notna(n) and r != 0) else None,
+            "Free Cash Flow ($B)": round(f / 1e9, 2) if pd.notna(f) else None,
+            "Total Debt ($B)": round(d / 1e9, 2) if pd.notna(d) else None,
+            "Diluted Shares (M)": round(s / 1e6, 1) if pd.notna(s) else None,
+        })
 
-    val_score = 50
-    if fwd_pe is not None:
-        val_score += 30 if fwd_pe < 20 else (10 if fwd_pe < 30 else -20)
-
-    clamp = lambda x: max(0, min(100, round(x)))
-    pillars = {
-        "quality": clamp(quality_score),
-        "growth": clamp(growth_score),
-        "health": clamp(health_score),
-        "valuation": clamp(val_score),
-    }
-    overall = round(sum(pillars.values()) / 4)
-
-    verdict = (
-        "STRONG BUY / CORE CANDIDATE" if overall >= 75 else
-        "ACCUMULATE / WATCHLIST" if overall >= 60 else
-        "HOLD / FAIRLY VALUED" if overall >= 45 else
-        "AVOID / HIGH RISK"
-    )
+    # 1-Year Price Chart vs SPY
+    chart_df = pd.DataFrame()
+    try:
+        h_stock = t.history(period="1y")["Close"]
+        h_spy = yf.Ticker("SPY").history(period="1y")["Close"]
+        if not h_stock.empty and not h_spy.empty:
+            comb = pd.DataFrame({
+                ticker.upper(): (h_stock / h_stock.iloc[0] - 1) * 100,
+                "SPY (S&P 500)": (h_spy / h_spy.iloc[0] - 1) * 100,
+            }).dropna()
+            chart_df = comb
+    except Exception:
+        pass
 
     return {
         "ticker": ticker.upper(),
         "name": info.get("shortName", ticker.upper()),
         "sector": info.get("sector", "N/A"),
-        "price": round(price, 2),
-        "overall_score": overall,
-        "verdict": verdict,
-        "pillars": pillars,
-        "metrics": {
-            "Trailing P/E": round(pe, 2) if pe else "N/A",
-            "Forward P/E": round(fwd_pe, 2) if fwd_pe else "N/A",
-            "Revenue Growth %": round(rev_growth * 100, 1) if rev_growth is not None else "N/A",
-            "Profit Margin %": round(profit_margin * 100, 1) if profit_margin is not None else "N/A",
-            "ROE %": round(roe * 100, 1) if roe is not None else "N/A",
-            "Debt to Equity": round(debt_to_equity, 1) if debt_to_equity is not None else "N/A",
-            "FCF Yield %": round((fcf / mcap) * 100, 2) if (fcf and mcap) else "N/A",
-        },
+        "industry": info.get("industry", "N/A"),
+        "price": round(float(price), 2),
+        "market_cap_B": round(info["marketCap"] / 1e9, 1) if info.get("marketCap") else "N/A",
+        "forward_PE": round(info["forwardPE"], 2) if info.get("forwardPE") else "N/A",
+        "trailing_PE": round(info["trailingPE"], 2) if info.get("trailingPE") else "N/A",
+        "roe_pct": round(info["returnOnEquity"] * 100, 1) if info.get("returnOnEquity") is not None else "N/A",
+        "debt_to_equity": round(info["debtToEquity"], 1) if info.get("debtToEquity") is not None else "N/A",
+        "history_4yr": history_rows,
+        "chart_df": chart_df,
     }
 
 
 def fetch_headlines(ticker: str):
-    headlines = []
+    def _get():
+        raw = yf.Ticker(ticker.upper()).news or []
+        out = []
+        for item in raw[:5]:
+            c = item.get("content", item)
+            if c.get("title"):
+                out.append(f"- {c['title']}")
+        return out
+
     try:
-        raw_news = yf.Ticker(ticker.upper()).news or []
-        for item in raw_news[:5]:
-            content = item.get("content", item)
-            title = content.get("title")
-            if title:
-                headlines.append(f"- {title}")
+        with ThreadPoolExecutor(max_workers=1) as ex:
+            items = ex.submit(_get).result(timeout=5)
+        return "\n".join(items) if items else "No recent headlines available."
     except Exception:
-        pass
-    return "\n".join(headlines) if headlines else "No recent headlines available."
+        return "No recent headlines available."
 
 
-def stream_committee_memo(client, scorecard: dict):
-    news_block = fetch_headlines(scorecard["ticker"])
+def stream_deep_memo(client, deep_data: dict, sector_row: dict | None):
+    news_block = fetch_headlines(deep_data["ticker"])
+    payload = {k: v for k, v in deep_data.items() if k != "chart_df"}
+    if sector_row:
+        payload["sector_relative_scores"] = {
+            "Overall": sector_row.get("Overall"),
+            "Quality": sector_row.get("Quality"),
+            "Growth": sector_row.get("Growth"),
+            "Health": sector_row.get("Health"),
+            "Valuation": sector_row.get("Valuation"),
+            "Verdict": sector_row.get("Verdict"),
+        }
+
     prompt = f"""
-You are a disciplined, long-term Chief Investment Officer advising a beginner-to-intermediate investor building a Core-and-Satellite portfolio.
+You are a disciplined, long-term Chief Investment Officer advising an investor building a Core-and-Satellite portfolio.
 
-Analyze the following live quantitative scorecard and recent news for {scorecard['name']} ({scorecard['ticker']}):
+Analyze the following 4-YEAR FINANCIAL TRAJECTORY, sector-relative scores, and recent news for {deep_data['name']} ({deep_data['ticker']}):
 
-QUANTITATIVE SCORECARD:
-{json.dumps(scorecard, indent=2)}
+4-YEAR FUNDAMENTALS & SCORES:
+{json.dumps(payload, indent=2)}
 
 RECENT NEWS HEADLINES:
 {news_block}
 
-Write a clear, plain-English Investment Committee Memo with these exact sections:
-1. **Bottom-Line Verdict** (2 sentences max: Is this a Core holding, a Satellite stock, or a Pass right now, and why?)
-2. **The Bull Case** (3 specific reasons this business could compound wealth over 5+ years, referencing the actual metrics above)
-3. **The Bear Case & Red Flags** (3 specific risks—valuation, debt, margin pressure, or headline risks)
-4. **Portfolio Fit & Next Step** (What a beginner should watch for in the next earnings report before committing real money)
+Write a thorough, plain-English Investment Committee Memo with these exact sections:
+1. **Bottom-Line Verdict** (Core holding, Satellite stock, or Pass right now—and why)
+2. **4-Year Trajectory Analysis** (Is revenue accelerating or slowing? Are margins expanding? Is Free Cash Flow consistently backing up Net Income? Are they buying back shares or diluting investors?)
+3. **The Bull Case** (3 specific compounding drivers grounded in the multi-year numbers)
+4. **The Bear Case & Red Flags** (3 concrete risks—valuation, debt trend, FCF compression, or cyclicality)
+5. **Portfolio Fit & Next Earnings Catalyst** (Exact metric to watch next quarter before committing capital)
 
 Keep it sharp, objective, and free of hype.
 """
     for model_name in ["gemini-3.8-flash", "gemini-3.5-flash-lite"]:
         try:
-            stream = client.models.generate_content_stream(
-                model=model_name,
-                contents=prompt,
-            )
+            stream = client.models.generate_content_stream(model=model_name, contents=prompt)
             for chunk in stream:
                 if chunk.text:
                     yield chunk.text
@@ -152,121 +170,122 @@ Keep it sharp, objective, and free of hype.
     yield "Could not generate memo right now. Wait 30 seconds and try again."
 
 
-# --- PAPER PORTFOLIO STATE ---
+# --- PORTFOLIO STATE ---
 if "portfolio" not in st.session_state:
     st.session_state.portfolio = pd.DataFrame(columns=[
         "Date", "Ticker", "Role", "Dollars_Invested",
         "Entry_Price", "Shares", "SPY_Entry_Price", "Model_Score"
     ])
 
-
-# --- HEADER ---
-st.title("📈 AI Investment Analyst")
-st.caption("Live Fundamental Scorecard • Gemini Investment Committee • Paper Portfolio vs. SPY")
+st.title("📈 AI Investment Analyst v2")
+st.caption("Mass-Scale S&P 500 Sector-Relative Screener • 4-Year Financial Deep Dive • Paper Portfolio vs. SPY")
 
 client = get_gemini_client()
-if not client:
-    st.warning("Add `Gemini_API_Key` in Streamlit Cloud Secrets to enable the AI Investment Committee.")
+rankings_df = load_market_rankings()
 
 tab1, tab2, tab3 = st.tabs([
-    "🔍 Stock Scorecard & AI Memo",
-    "📊 Watchlist Screener",
+    "🌐 S&P 500 Mass Screener",
+    "🔬 4-Year Deep Dive & AI Memo",
     "💼 Paper Portfolio vs. SPY",
 ])
 
 # ==========================================
-# TAB 1: SINGLE STOCK SCORECARD & AI MEMO
+# TAB 1: MASS-SCALE S&P 500 SCREENER
 # ==========================================
 with tab1:
-    col_in, col_btn = st.columns([3, 1])
-    with col_in:
-        ticker_input = st.text_input("Enter a stock ticker", value="MSFT", max_chars=10).strip().upper()
-    with col_btn:
-        st.write("")
-        st.write("")
-        analyze_clicked = st.button("Analyze Stock", type="primary", use_container_width=True)
+    if rankings_df.empty:
+        st.info(
+            "Waiting for your first S&P 500 scan to finish! "
+            "Go to **GitHub → Actions → Daily S&P 500 Deep Scan → Run workflow**. "
+            "Once it finishes (~6–8 min), refresh this page to see all 500 ranked stocks instantly."
+        )
+    else:
+        last_up = rankings_df["Last_Updated"].iloc[0] if "Last_Updated" in rankings_df.columns else "Recently"
+        st.caption(f"Loaded **{len(rankings_df)} S&P 500 stocks** instantaneously • Last updated: `{last_up}`")
 
-    if analyze_clicked or ticker_input:
-        with st.spinner(f"Fetching live fundamentals for {ticker_input}..."):
-            data = analyze_stock(ticker_input)
+        f1, f2, f3 = st.columns(3)
+        sectors = ["All Sectors"] + sorted(rankings_df["Sector"].dropna().unique().tolist())
+        sel_sector = f1.selectbox("Filter by Sector", sectors)
+        min_score = f2.slider("Minimum Overall Score", 0, 100, 70)
+        verdict_filter = f3.multiselect(
+            "Verdict",
+            ["STRONG BUY / CORE", "ACCUMULATE / WATCHLIST", "HOLD / FAIRLY VALUED", "AVOID / HIGH RISK"],
+            default=["STRONG BUY / CORE", "ACCUMULATE / WATCHLIST"],
+        )
 
-        if not data:
-            st.error(f"Could not find live data for `{ticker_input}`. Check the symbol and try again.")
-        else:
-            st.subheader(f"{data['name']} ({data['ticker']}) — ${data['price']:,.2f}")
-            st.markdown(f"**Sector:** {data['sector']} &nbsp;|&nbsp; **Verdict:** `{data['verdict']}`")
+        filtered = rankings_df[rankings_df["Overall"] >= min_score]
+        if sel_sector != "All Sectors":
+            filtered = filtered[filtered["Sector"] == sel_sector]
+        if verdict_filter:
+            filtered = filtered[filtered["Verdict"].isin(verdict_filter)]
 
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Overall Score", f"{data['overall_score']}/100")
-            m2.metric("Quality", f"{data['pillars']['quality']}/100")
-            m3.metric("Growth", f"{data['pillars']['growth']}/100")
-            m4.metric("Health", f"{data['pillars']['health']}/100")
-            m5.metric("Valuation", f"{data['pillars']['valuation']}/100")
-
-            st.divider()
-            left, right = st.columns([1, 2])
-
-            with left:
-                st.markdown("#### Key Fundamentals")
-                metrics_df = pd.DataFrame(
-                    list(data["metrics"].items()),
-                    columns=["Metric", "Value"],
-                )
-                st.dataframe(metrics_df, hide_index=True, use_container_width=True)
-
-            with right:
-                st.markdown("#### AI Investment Committee Memo")
-                if st.button(f"Generate AI Memo for {data['ticker']}", use_container_width=True):
-                    if not client:
-                        st.error("Missing Gemini API key in Secrets.")
-                    else:
-                        st.write_stream(stream_committee_memo(client, data))
+        display_cols = [
+            "Ticker", "Name", "Sector", "Price", "Overall", "Quality", "Growth",
+            "Health", "Valuation", "Rev_CAGR_3Y", "Profit_Margin", "FCF_Yield",
+            "Fwd_PE", "Return_1Y", "Verdict"
+        ]
+        st.dataframe(filtered[display_cols], hide_index=True, use_container_width=True, height=520)
 
 # ==========================================
-# TAB 2: WATCHLIST SCREENER
+# TAB 2: 4-YEAR DEEP DIVE & AI MEMO
 # ==========================================
 with tab2:
-    st.markdown("Scan and rank multiple stocks side-by-side (10-second timeout per ticker).")
-    watchlist_text = st.text_input(
-        "Watchlist (comma-separated tickers)",
-        value="MSFT, AAPL, NVDA, COST, JNJ",
-    )
+    c_in, c_btn = st.columns([3, 1])
+    with c_in:
+        ticker_input = st.text_input("Enter any stock ticker for 4-Year Deep Dive", value="MSFT").strip().upper()
+    with c_btn:
+        st.write("")
+        st.write("")
+        run_btn = st.button("Load 4-Year Analysis", type="primary", use_container_width=True)
 
-    if st.button("Run Watchlist Screener", type="primary"):
-        tickers = [t.strip().upper() for t in watchlist_text.split(",") if t.strip()]
-        rows = []
-        progress = st.progress(0, text="Starting scan...")
+    if run_btn or ticker_input:
+        with st.spinner(f"Pulling 4-year financial statements & price history for {ticker_input}..."):
+            deep = get_4yr_deep_dive(ticker_input)
 
-        for idx, sym in enumerate(tickers):
-            progress.progress((idx + 1) / len(tickers), text=f"Checking {sym}...")
-            try:
-                with ThreadPoolExecutor(max_workers=1) as ex:
-                    res = ex.submit(analyze_stock, sym).result(timeout=10)
-                if res:
-                    rows.append({
-                        "Ticker": res["ticker"],
-                        "Price": res["price"],
-                        "Overall": res["overall_score"],
-                        "Quality": res["pillars"]["quality"],
-                        "Growth": res["pillars"]["growth"],
-                        "Health": res["pillars"]["health"],
-                        "Valuation": res["pillars"]["valuation"],
-                        "Fwd P/E": res["metrics"]["Forward P/E"],
-                        "Rev Growth %": res["metrics"]["Revenue Growth %"],
-                        "Verdict": res["verdict"],
-                    })
-                time.sleep(0.4)
-            except TimeoutError:
-                st.toast(f"{sym} timed out (skipped)")
-            except Exception:
-                continue
-
-        progress.empty()
-        if rows:
-            df = pd.DataFrame(rows).sort_values(by="Overall", ascending=False).reset_index(drop=True)
-            st.dataframe(df, hide_index=True, use_container_width=True)
+        if not deep:
+            st.error(f"Could not find data for `{ticker_input}`.")
         else:
-            st.warning("No stocks returned data. Yahoo Finance may be temporarily rate-limiting—try again in 1 minute.")
+            st.subheader(f"{deep['name']} ({deep['ticker']}) — ${deep['price']:,.2f}")
+            st.markdown(
+                f"**Sector:** {deep['sector']} ({deep['industry']}) &nbsp;|&nbsp; "
+                f"**Market Cap:** ${deep['market_cap_B']}B &nbsp;|&nbsp; "
+                f"**Fwd P/E:** {deep['forward_PE']} &nbsp;|&nbsp; "
+                f"**ROE:** {deep['roe_pct']}%"
+            )
+
+            # Show sector-relative scores if ticker is in S&P 500 rankings
+            sector_row = None
+            if not rankings_df.empty and ticker_input in rankings_df["Ticker"].values:
+                sector_row = rankings_df[rankings_df["Ticker"] == ticker_input].iloc[0].to_dict()
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Sector-Adjusted Score", f"{sector_row['Overall']}/100")
+                m2.metric("Quality (vs Peers)", f"{sector_row['Quality']}/100")
+                m3.metric("Growth (vs Peers)", f"{sector_row['Growth']}/100")
+                m4.metric("Health (vs Peers)", f"{sector_row['Health']}/100")
+                m5.metric("Valuation (vs Peers)", f"{sector_row['Valuation']}/100")
+
+            st.divider()
+            left, right = st.columns([1.2, 1])
+
+            with left:
+                st.markdown("#### 4-Year Financial Trajectory")
+                st.dataframe(pd.DataFrame(deep["history_4yr"]), hide_index=True, use_container_width=True)
+
+            with right:
+                st.markdown("#### 1-Year Return (%) vs. S&P 500")
+                if not deep["chart_df"].empty:
+                    st.line_chart(deep["chart_df"], height=240)
+                else:
+                    st.caption("Price chart unavailable.")
+
+            st.divider()
+            st.markdown("#### AI Investment Committee Memo (4-Year Context)")
+            if st.button(f"Generate Deep-Dive Memo for {deep['ticker']}", type="primary"):
+                if not client:
+                    st.error("Missing Gemini_API_Key in Streamlit Secrets.")
+                else:
+                    with st.spinner("Analyzing 4-year statements and recent news..."):
+                        st.write_stream(stream_deep_memo(client, deep, sector_row))
 
 # ==========================================
 # TAB 3: PAPER PORTFOLIO VS. SPY
@@ -304,7 +323,6 @@ with tab3:
             except Exception as e:
                 st.error(f"Could not fetch live price for {buy_ticker}: {e}")
 
-    # Save / Load CSV so your portfolio persists across browser sessions
     u1, u2 = st.columns(2)
     with u1:
         uploaded = st.file_uploader("Upload saved portfolio CSV", type="csv")
@@ -319,10 +337,9 @@ with tab3:
                 mime="text/csv",
             )
 
-    # Live Benchmark Table
     df_port = st.session_state.portfolio
     if df_port.empty:
-        st.info("No paper trades logged yet. Add a trade above or upload your CSV from Google Drive.")
+        st.info("No paper trades logged yet. Add a trade above or upload your CSV.")
     else:
         spy_now = yf.Ticker("SPY").fast_info["lastPrice"]
         live_rows = []
