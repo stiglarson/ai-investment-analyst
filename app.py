@@ -117,12 +117,15 @@ def fetch_headlines(ticker: str):
                 out.append(f"- {c['title']}")
         return out
 
+    ex = ThreadPoolExecutor(max_workers=1)
+    future = ex.submit(_get)
     try:
-        with ThreadPoolExecutor(max_workers=1) as ex:
-            items = ex.submit(_get).result(timeout=5)
+        items = future.result(timeout=4)
         return "\n".join(items) if items else "No recent headlines available."
     except Exception:
         return "No recent headlines available."
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def stream_deep_memo(client, deep_data: dict, sector_row: dict | None):
@@ -144,7 +147,7 @@ You are a disciplined, long-term Chief Investment Officer advising an investor b
 Analyze the following 4-YEAR FINANCIAL TRAJECTORY, sector-relative scores, and recent news for {deep_data['name']} ({deep_data['ticker']}):
 
 4-YEAR FUNDAMENTALS & SCORES:
-{json.dumps(payload, indent=2)}
+{json.dumps(payload, indent=2, default=str)}
 
 RECENT NEWS HEADLINES:
 {news_block}
