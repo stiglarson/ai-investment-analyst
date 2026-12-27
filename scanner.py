@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -202,6 +203,152 @@ def sector_pct(df, col, ascending=True):
     return ranked.fillna(50.0)
 
 
+def get_live_price(ticker: str, price_map: dict, fallback_prices: dict):
+    if ticker in price_map and pd.notna(price_map[ticker]) and price_map[ticker] > 0:
+        return float(price_map[ticker])
+    try:
+        p = float(yf.Ticker(ticker).history(period="5d")["Close"].dropna().iloc[-1])
+        if p > 0:
+            return p
+    except Exception:
+        pass
+    return float(fallback_prices.get(ticker, 0.0))
+
+
+def build_equal_weight_holdings(tickers, capital: float, price_map: dict, last_prices: dict):
+    valid = [t for t in tickers if get_live_price(t, price_map, last_prices) > 0]
+    if not valid:
+        return {}
+    per_stock = capital / len(valid)
+    holdings = {}
+    for t in valid:
+        p = get_live_price(t, price_map, last_prices)
+        holdings[t] = round(per_stock / p, 6)
+        last_prices[t] = round(p, 2)
+    return holdings
+
+
+def update_shadow_portfolios(df: pd.DataFrame):
+    state_file = "shadow_portfolios.json"
+    log_file = "performance_log.csv"
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    current_month = today_str[:7]
+    start_capital = 10000.0
+
+    price_map = dict(zip(df["Ticker"], df["Price"]))
+
+    # Get SPY benchmark price
+    spy_price = None
+    try:
+        spy_price = float(yf.Ticker("SPY").history(period="5d")["Close"].dropna().iloc[-1])
+    except Exception:
+        pass
+
+    state = {}
+    if os.path.exists(state_file):
+        try:
+            with open(state_file, "r") as f:
+                state = json.load(f)
+        except Exception:
+            state = {}
+
+    if not spy_price or spy_price <= 0:
+        spy_price = float(state.get("last_spy_price", 0.0))
+    if spy_price <= 0:
+        print("Skipping shadow portfolio update: could not fetch SPY price.")
+        return
+
+    top5_core_tickers = (
+        df[df["Core_Eligible"] == True]
+        .sort_values(by="Core_Score", ascending=False)["Ticker"]
+        .head(5)
+        .tolist()
+    )
+    top10_overall_tickers = (
+        df.sort_values(by="Overall", ascending=False)["Ticker"]
+        .head(10)
+        .tolist()
+    )
+
+    last_prices = state.get("last_prices", {})
+
+    # Initialize on Day 1
+    if not state or "spy_shares" not in state:
+        core5_holdings = build_equal_weight_holdings(top5_core_tickers, start_capital, price_map, last_prices)
+        overall10_holdings = build_equal_weight_holdings(top10_overall_tickers, start_capital, price_map, last_prices)
+        state = {
+            "start_date": today_str,
+            "last_rebalance_month": current_month,
+            "start_capital": start_capital,
+            "spy_shares": round(start_capital / spy_price, 6),
+            "last_spy_price": round(spy_price, 2),
+            "core5_holdings": core5_holdings,
+            "overall10_holdings": overall10_holdings,
+            "last_prices": last_prices,
+        }
+        core5_val = start_capital
+        overall10_val = start_capital
+        spy_val = start_capital
+    else:
+        # Mark-to-market existing holdings
+        def mark_to_market(holdings):
+            total = 0.0
+            for sym, sh in holdings.items():
+                p = get_live_price(sym, price_map, last_prices)
+                if p > 0:
+                    last_prices[sym] = round(p, 2)
+                total += sh * p
+            return total
+
+        core5_val = mark_to_market(state["core5_holdings"])
+        overall10_val = mark_to_market(state["overall10_holdings"])
+        spy_val = state["spy_shares"] * spy_price
+        state["last_spy_price"] = round(spy_price, 2)
+
+        # Auto-rebalance on the first scan of a new month
+        if state.get("last_rebalance_month") != current_month:
+            print(f"New month ({current_month}): rebalancing shadow portfolios...")
+            state["core5_holdings"] = build_equal_weight_holdings(top5_core_tickers, core5_val, price_map, last_prices)
+            state["overall10_holdings"] = build_equal_weight_holdings(top10_overall_tickers, overall10_val, price_map, last_prices)
+            state["last_rebalance_month"] = current_month
+
+        state["last_prices"] = last_prices
+
+    with open(state_file, "w") as f:
+        json.dump(state, f, indent=2)
+
+    base = float(state.get("start_capital", start_capital))
+    core5_ret = round(((core5_val / base) - 1) * 100, 2)
+    overall10_ret = round(((overall10_val / base) - 1) * 100, 2)
+    spy_ret = round(((spy_val / base) - 1) * 100, 2)
+
+    new_row = {
+        "Date": today_str,
+        "Top5_Core_Val": round(core5_val, 2),
+        "Top5_Core_Ret_Pct": core5_ret,
+        "Top10_Overall_Val": round(overall10_val, 2),
+        "Top10_Overall_Ret_Pct": overall10_ret,
+        "SPY_Val": round(spy_val, 2),
+        "SPY_Ret_Pct": spy_ret,
+        "Core5_Alpha_Pct": round(core5_ret - spy_ret, 2),
+        "Overall10_Alpha_Pct": round(overall10_ret - spy_ret, 2),
+        "Top5_Core_Tickers": ", ".join(state["core5_holdings"].keys()),
+        "Top10_Overall_Tickers": ", ".join(state["overall10_holdings"].keys()),
+    }
+
+    if os.path.exists(log_file):
+        log_df = pd.read_csv(log_file)
+        # Replace today's row if run multiple times on the same date
+        log_df = log_df[log_df["Date"] != today_str]
+        log_df = pd.concat([log_df, pd.DataFrame([new_row])], ignore_index=True)
+    else:
+        log_df = pd.DataFrame([new_row])
+
+    log_df = log_df.sort_values("Date").reset_index(drop=True)
+    log_df.to_csv(log_file, index=False)
+    print(f"Logged shadow benchmark for {today_str}: Core5={core5_ret:+.2f}%, Overall10={overall10_ret:+.2f}%, SPY={spy_ret:+.2f}%")
+
+
 def main():
     prev_ranks = {}
     if os.path.exists("market_rankings.csv"):
@@ -295,6 +442,9 @@ def main():
 
     df.to_csv("market_rankings.csv", index=False)
     print(f"Saved {len(df)} ranked stocks to market_rankings.csv")
+
+    # Update automated daily shadow portfolios vs SPY
+    update_shadow_portfolios(df)
 
 
 if __name__ == "__main__":
