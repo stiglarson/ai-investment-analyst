@@ -3,7 +3,7 @@
   "last_rebalance_month": "2026-12",
   "start_capital": 10000.0,
   "spy_shares": 13.509315,
-  "last_spy_price": 740.23,
+  "last_spy_price": 738.58,
   "core5_holdings": {
     "FISV": 39.486673,
     "DECK": 26.188294,
@@ -24,17 +24,17 @@
     "NVDA": 7.050694
   },
   "last_prices": {
-    "FISV": 50.65,
-    "DECK": 76.37,
-    "CF": 110.72,
-    "INCY": 114.94,
-    "GOOG": 289.2,
-    "SNDK": 87.46,
-    "VST": 148.74,
-    "MU": 760.19,
-    "EME": 690.09,
-    "NEM": 108.69,
-    "EXPE": 235.88,
-    "NVDA": 141.83
+    "FISV": 51.03,
+    "DECK": 74.92,
+    "CF": 111.56,
+    "INCY": 114.06,
+    "GOOG": 285.76,
+    "SNDK": 87.7,
+    "VST": 147.99,
+    "MU": 746.26,
+    "EME": 692.28,
+    "NEM": 107.98,
+    "EXPE": 233.35,
+    "NVDA": 141.85
   }
 }

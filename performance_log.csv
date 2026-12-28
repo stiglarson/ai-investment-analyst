@@ -1,2 +1,3 @@
 Date,Top5_Core_Val,Top5_Core_Ret_Pct,Top10_Overall_Val,Top10_Overall_Ret_Pct,SPY_Val,SPY_Ret_Pct,Core5_Alpha_Pct,Overall10_Alpha_Pct,Top5_Core_Tickers,Top10_Overall_Tickers
 2026-12-27,10000.0,0.0,10000.0,0.0,10000.0,0.0,0.0,0.0,"FISV, DECK, CF, INCY, GOOG","FISV, SNDK, VST, MU, INCY, EME, NEM, DECK, EXPE, NVDA"
+2026-12-28,9953.1,-0.47,9946.29,-0.54,9977.71,-0.22,-0.25,-0.32,"FISV, DECK, CF, INCY, GOOG","FISV, SNDK, VST, MU, INCY, EME, NEM, DECK, EXPE, NVDA"
